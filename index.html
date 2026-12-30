@@ -54,7 +54,7 @@
             <button
                 type="button"
                 onclick="copyWgetCommand()"
-                class="mt-2 px-3 py-1 rounded-md bg-slate-100 text-slate-600 text-xs hover:bg-slate-200 transition-colors"
+                class="mt-2 px-4 py-2 rounded-lg border border-slate-200 bg-white text-slate-600 text-sm transition-colors hover:bg-slate-200"
             >
                 <span id="copyWgetBtnText">复制 wget 命令</span>
             </button>
@@ -733,8 +733,10 @@
             navigator.clipboard.writeText(command);
             const btnText = document.getElementById('copyWgetBtnText');
             btnText.innerText = tr('wgetCopied');
+            btnText.classList.add('text-green-600');
             setTimeout(() => {
                 btnText.innerText = tr('copyWget');
+                btnText.classList.remove('text-green-600');
             }, 1500);
         }
 
