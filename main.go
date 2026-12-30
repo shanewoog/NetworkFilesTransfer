@@ -97,9 +97,7 @@ func main() {
 	r.StaticFile("/qrcode.min.js", "./qrcode.min.js")
 	r.StaticFile("/favicon.svg", "./favicon.svg")
 	r.StaticFile("/download", "./download.html")
-	r.GET("/:code", func(c *gin.Context) {
-		c.File("./download.html")
-	})
+	r.GET("/:code", shortDownloadLink)
 
 	api := r.Group("/api")
 	{
@@ -608,13 +606,19 @@ func getFileInfo(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{"name": name, "size": size, "expire_at": expireAt, "download_count": downloadCount, "download_limit": downloadLimit})
 }
-func download(c *gin.Context) {
-	code := c.Param("code")
-	var path, name, primaryBackend string
+
+type downloadTarget struct {
+	URL   string
+	Via   string
+	Token string
+}
+
+// resolveDownloadTarget validates a share code and returns where its download should go.
+func resolveDownloadTarget(code string) (downloadTarget, int, string) {
+	var path, primaryBackend string
 	var downloadCount, downloadLimit int
-	if err := db.QueryRow("SELECT path, name, COALESCE(download_count, 0), COALESCE(NULLIF(download_limit, 0), ?), COALESCE(NULLIF(primary_backend, ''), ?) FROM files WHERE code = ?", globalCfg.DownloadLimit, uploadModeLocal, code).Scan(&path, &name, &downloadCount, &downloadLimit, &primaryBackend); err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "file not found or expired"})
-		return
+	if err := db.QueryRow("SELECT path, COALESCE(download_count, 0), COALESCE(NULLIF(download_limit, 0), ?), COALESCE(NULLIF(primary_backend, ''), ?) FROM files WHERE code = ?", globalCfg.DownloadLimit, uploadModeLocal, code).Scan(&path, &downloadCount, &downloadLimit, &primaryBackend); err != nil {
+		return downloadTarget{}, http.StatusNotFound, "file not found or expired"
 	}
 
 	if downloadLimit <= 0 {
@@ -622,8 +626,7 @@ func download(c *gin.Context) {
 	}
 	if downloadCount >= downloadLimit {
 		deleteFileAndRecordByCode(code, path)
-		c.JSON(http.StatusNotFound, gin.H{"error": "file not found or expired"})
-		return
+		return downloadTarget{}, http.StatusNotFound, "file not found or expired"
 	}
 
 	if globalR2Cfg.hasAccessDomain() {
@@ -634,28 +637,65 @@ func download(c *gin.Context) {
 				if _, err := db.Exec("UPDATE files SET download_count = download_count + 1 WHERE code = ?", code); err != nil {
 					log.Printf("increment download count for R2 download failed: code=%s, err=%v", code, err)
 				}
-				c.JSON(http.StatusOK, gin.H{"url": r2URL, "via": "r2"})
-				return
+				return downloadTarget{URL: r2URL, Via: "r2"}, 0, ""
 			}
 		} else if err != sql.ErrNoRows {
 			log.Printf("query uploaded R2 replica failed: code=%s, err=%v", code, err)
 		}
 	}
 	if primaryBackend == replicaBackendR2 {
-		c.JSON(http.StatusNotFound, gin.H{"error": "file not found or expired"})
-		return
+		return downloadTarget{}, http.StatusNotFound, "file not found or expired"
 	}
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
 			deleteFileRecordByCode(code)
 		}
-		c.JSON(http.StatusNotFound, gin.H{"error": "file not found or expired"})
-		return
+		return downloadTarget{}, http.StatusNotFound, "file not found or expired"
 	}
 
 	token := randomString(32)
 	db.Exec("INSERT INTO temp_tokens (code, token, created_at) VALUES (?, ?, ?)", code, token, time.Now().Unix())
-	c.JSON(http.StatusOK, gin.H{"token": token, "url": "/temp/" + token})
+	return downloadTarget{URL: "/temp/" + token, Via: "local", Token: token}, 0, ""
+}
+
+func download(c *gin.Context) {
+	target, status, message := resolveDownloadTarget(c.Param("code"))
+	if status != 0 {
+		c.JSON(status, gin.H{"error": message})
+		return
+	}
+	if target.Via == "r2" {
+		c.JSON(http.StatusOK, gin.H{"url": target.URL, "via": "r2"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"token": target.Token, "url": target.URL})
+}
+
+func isCommandLineDownloader(userAgent string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(userAgent))
+	if normalized == "" {
+		return false
+	}
+	for _, marker := range []string{"wget", "curl", "aria2", "httpie"} {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// shortDownloadLink serves download.html to browsers and redirects CLI tools directly to the file.
+func shortDownloadLink(c *gin.Context) {
+	if !isCommandLineDownloader(c.GetHeader("User-Agent")) {
+		c.File("./download.html")
+		return
+	}
+	target, status, message := resolveDownloadTarget(c.Param("code"))
+	if status != 0 {
+		c.JSON(status, gin.H{"error": message})
+		return
+	}
+	c.Redirect(http.StatusFound, target.URL)
 }
 func tempDownload(c *gin.Context) {
 	token := c.Param("token")
@@ -692,9 +732,43 @@ func tempDownload(c *gin.Context) {
 
 	c.Header("Content-Type", "application/octet-stream")
 	c.Header("Content-Length", fmt.Sprintf("%d", size))
-	c.Header("Content-Disposition", "attachment; filename="+url.PathEscape(name))
+	c.Header("Content-Disposition", contentDispositionAttachment(name))
 	c.Header("Accept-Ranges", "bytes")
 	c.File(path)
+}
+func contentDispositionAttachment(filename string) string {
+	return fmt.Sprintf("attachment; filename=\"%s\"; filename*=UTF-8''%s", asciiFallbackFilename(filename), encodeRFC5987Value(filename))
+}
+
+func asciiFallbackFilename(name string) string {
+	base := filepath.Base(strings.TrimSpace(name))
+	var b strings.Builder
+	for _, r := range base {
+		if r > 0x20 && r < 0x7f && r != '"' && r != '\\' && r != '/' {
+			b.WriteRune(r)
+		}
+	}
+	fallback := strings.Trim(b.String(), " .")
+	if fallback != "" {
+		return fallback
+	}
+	if ext := filepath.Ext(base); ext != "" {
+		var extBuilder strings.Builder
+		for _, r := range ext {
+			if r > 0x20 && r < 0x7f && r != '"' && r != '\\' && r != '/' {
+				extBuilder.WriteRune(r)
+			}
+		}
+		cleanExt := strings.Trim(extBuilder.String(), " .")
+		if cleanExt != "" {
+			return "download" + cleanExt
+		}
+	}
+	return "download"
+}
+
+func encodeRFC5987Value(value string) string {
+	return strings.ReplaceAll(url.QueryEscape(value), "+", "%20")
 }
 func initEnv() {
 	if err := os.MkdirAll(globalCfg.UploadDir, os.ModePerm); err != nil {

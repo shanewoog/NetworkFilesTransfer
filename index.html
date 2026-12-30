@@ -51,6 +51,13 @@
                 title="点击复制"
             ></div>
             <p id="copyHint" class="text-[10px] text-slate-400">点击上方链接即可复制</p>
+            <button
+                type="button"
+                onclick="copyWgetCommand()"
+                class="mt-2 px-3 py-1 rounded-md bg-slate-100 text-slate-600 text-xs hover:bg-slate-200 transition-colors"
+            >
+                <span id="copyWgetBtnText">复制 wget 命令</span>
+            </button>
             <div class="mt-4 flex items-center justify-center gap-4">
                 <button
                     type="button"
@@ -85,6 +92,8 @@
                 success: '上传成功',
                 copyTitle: '点击复制',
                 copyHint: '点击上方链接即可复制',
+                copyWget: '复制 wget 命令',
+                wgetCopied: 'wget 命令已复制',
                 share: '分享',
                 version: (version) => `版本 ${version}`,
                 uploadFailed: '上传失败',
@@ -115,6 +124,8 @@
                 success: 'Upload complete',
                 copyTitle: 'Click to copy',
                 copyHint: 'Click the link above to copy it',
+                copyWget: 'Copy wget command',
+                wgetCopied: 'wget command copied',
                 share: 'Share',
                 version: (version) => `Version ${version}`,
                 uploadFailed: 'Upload failed',
@@ -197,6 +208,7 @@
             document.getElementById('successTitle').innerText = tr('success');
             document.getElementById('shareLink').title = tr('copyTitle');
             document.getElementById('copyHint').innerText = tr('copyHint');
+            document.getElementById('copyWgetBtnText').innerText = tr('copyWget');
             document.getElementById('shareButtonText').innerText = tr('share');
             document.getElementById('langZhBtn').classList.toggle('active', currentLang === 'zh');
             document.getElementById('langEnBtn').classList.toggle('active', currentLang === 'en');
@@ -706,6 +718,23 @@
             setTimeout(() => {
                 shareLink.innerText = originalText;
                 shareLink.classList.replace('bg-green-100', 'bg-slate-100');
+            }, 1500);
+        }
+
+        function buildWgetCommand() {
+            const url = currentShareUrl || shareLink.innerText.trim();
+            if (!url) return '';
+            return `wget --content-disposition "${url}"`;
+        }
+
+        function copyWgetCommand() {
+            const command = buildWgetCommand();
+            if (!command) return;
+            navigator.clipboard.writeText(command);
+            const btnText = document.getElementById('copyWgetBtnText');
+            btnText.innerText = tr('wgetCopied');
+            setTimeout(() => {
+                btnText.innerText = tr('copyWget');
             }, 1500);
         }
 
